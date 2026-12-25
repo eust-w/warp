@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import ctypes
 import functools
 import os
 import pathlib
@@ -90,6 +91,22 @@ def packman_llvm_platform(arch: str) -> str:
     return f"linux-{arch}"
 
 
+def _decode_command_output(output: bytes) -> str:
+    """Decode the output of a build tool without failing on localized text.
+
+    MSVC and ``cmd.exe`` write in the console code page (cp932 on Japanese Windows, for example), while
+    Clang and NVCC write UTF-8. Bytes that fit neither are escaped, so the result can always be printed.
+    """
+    try:
+        return output.decode("utf-8")
+    except UnicodeDecodeError:
+        encoding = "utf-8"
+        if os.name == "nt":
+            code_page = ctypes.windll.kernel32.GetConsoleOutputCP()  # 0 without a console
+            encoding = f"cp{code_page}" if code_page else "oem"
+        return output.decode(encoding, errors="backslashreplace")
+
+
 def run_cmd(cmd, print_success_output=True):
     if verbose_cmd:
         print(cmd)
@@ -98,7 +115,7 @@ def run_cmd(cmd, print_success_output=True):
         output = subprocess.check_output(cmd, stderr=subprocess.STDOUT, shell=True)
         # Print output even on success to show warnings
         if print_success_output and output:
-            decoded_output = output.decode()
+            decoded_output = _decode_command_output(output)
             if decoded_output.strip():  # Only print if not just whitespace
                 # In parallel builds, associate output with its command for clarity
                 # Use single print to avoid interleaving with other processes
@@ -106,7 +123,8 @@ def run_cmd(cmd, print_success_output=True):
         return output
     except subprocess.CalledProcessError as e:
         # Single print to avoid interleaving in parallel builds
-        print(f"Command failed with exit code {e.returncode}: {cmd}\nCommand output was:\n{e.output.decode()}")
+        decoded_output = _decode_command_output(e.output)
+        print(f"Command failed with exit code {e.returncode}: {cmd}\nCommand output was:\n{decoded_output}")
         raise e
 
 
@@ -187,18 +205,18 @@ def find_host_compiler(host_arch: Architecture | None = None) -> str:
             if host_arch == "aarch64"
             else "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
         )
-        vs_path = (
-            run_cmd(f'"{vswhere_path}" -latest -requires {component} -property installationPath').decode().rstrip()
-        )
+        vs_path = _decode_command_output(
+            run_cmd(f'"{vswhere_path}" -latest -requires {component} -property installationPath')
+        ).rstrip()
         vsvars_path, vsvars_arguments = _msvc_environment_script(vs_path, host_arch)
 
         if not os.path.isfile(vsvars_path):
             return ""  # Signal to caller that VS environment script not found
 
         vsvars_command = " ".join([f'"{vsvars_path}"', *vsvars_arguments])
-        output = run_cmd(
-            f"{vsvars_command} && echo {_VCVARS_ENV_DUMP_MARKER} && set", print_success_output=False
-        ).decode()
+        output = _decode_command_output(
+            run_cmd(f"{vsvars_command} && echo {_VCVARS_ENV_DUMP_MARKER} && set", print_success_output=False)
+        )
 
         os.environ.update(_parse_vcvars_environment(output))
 
